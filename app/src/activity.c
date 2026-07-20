@@ -80,19 +80,38 @@ static const char *const zmk_sleep_bc_stage_names[] = {
     "5 sys_poweroff reached (normal for a wake from deep sleep)",
 };
 
-static int zmk_sleep_bc_boot_report(void) {
-    if (zmk_sleep_bc.magic == ZMK_SLEEP_BC_MAGIC && zmk_sleep_bc.stage != 0 &&
-        zmk_sleep_bc.stage < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
+/* Copy of the breadcrumb the previous boot left behind, re-logged
+ * periodically so it is visible whenever a USB console attaches (the
+ * one-shot boot log is long gone from the ring buffer by then). */
+static struct zmk_sleep_bc zmk_sleep_bc_prev;
+
+static void zmk_sleep_bc_report_work_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(zmk_sleep_bc_report_work, zmk_sleep_bc_report_work_cb);
+
+static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    if (zmk_sleep_bc_prev.magic == ZMK_SLEEP_BC_MAGIC && zmk_sleep_bc_prev.stage != 0 &&
+        zmk_sleep_bc_prev.stage < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
         LOG_WRN("SLEEP-DEBUG breadcrumb from previous boot: stage [%s]%s%s at uptime %lld ms",
-                zmk_sleep_bc_stage_names[zmk_sleep_bc.stage],
-                zmk_sleep_bc.detail[0] ? " dev=" : "", zmk_sleep_bc.detail,
-                zmk_sleep_bc.uptime_ms);
+                zmk_sleep_bc_stage_names[zmk_sleep_bc_prev.stage],
+                zmk_sleep_bc_prev.detail[0] ? " dev=" : "", zmk_sleep_bc_prev.detail,
+                zmk_sleep_bc_prev.uptime_ms);
     } else {
         LOG_INF("SLEEP-DEBUG: no breadcrumb from previous boot");
     }
+
+    k_work_schedule(&zmk_sleep_bc_report_work, K_SECONDS(30));
+}
+
+static int zmk_sleep_bc_boot_report(void) {
+    zmk_sleep_bc_prev = zmk_sleep_bc;
+
     zmk_sleep_bc.magic = ZMK_SLEEP_BC_MAGIC;
     zmk_sleep_bc.stage = 0;
     zmk_sleep_bc.detail[0] = '\0';
+
+    k_work_schedule(&zmk_sleep_bc_report_work, K_SECONDS(5));
     return 0;
 }
 SYS_INIT(zmk_sleep_bc_boot_report, APPLICATION, 98);
