@@ -38,6 +38,66 @@ bool is_usb_power_present(void) {
 #endif /* IS_ENABLED(CONFIG_USB_DEVICE_STACK) */
 }
 
+#if IS_ENABLED(CONFIG_ZMK_SLEEP)
+/* SLEEP-DEBUG (branch-only): breadcrumbs across the sleep-entry sequence,
+ * kept in noinit RAM so they survive a reset-button press after a hang.
+ * After a wedge: single-tap reset, plug USB, read the boot log. */
+#include <string.h>
+
+#define ZMK_SLEEP_BC_MAGIC 0x51EEDB06
+
+struct zmk_sleep_bc {
+    uint32_t magic;
+    uint32_t stage;
+    int64_t uptime_ms;
+    char detail[48];
+};
+
+__noinit static struct zmk_sleep_bc zmk_sleep_bc;
+
+/* Set while the SLEEP activity event is being dispatched so the event
+ * manager can breadcrumb each listener callback (see event_manager.c). */
+bool zmk_sleep_bc_in_sleep_event;
+
+void zmk_sleep_bc_mark(uint32_t stage, const char *detail) {
+    zmk_sleep_bc.magic = ZMK_SLEEP_BC_MAGIC;
+    zmk_sleep_bc.stage = stage;
+    zmk_sleep_bc.uptime_ms = k_uptime_get();
+    if (detail) {
+        strncpy(zmk_sleep_bc.detail, detail, sizeof(zmk_sleep_bc.detail) - 1);
+        zmk_sleep_bc.detail[sizeof(zmk_sleep_bc.detail) - 1] = '\0';
+    } else {
+        zmk_sleep_bc.detail[0] = '\0';
+    }
+}
+
+static const char *const zmk_sleep_bc_stage_names[] = {
+    "0 none",
+    "1 raising SLEEP activity event (a listener may have hung)",
+    "2 SLEEP event done, about to suspend devices",
+    "3 suspending device (this device's PM action may have hung)",
+    "4 all devices suspended, before sys_poweroff",
+    "5 sys_poweroff reached (normal for a wake from deep sleep)",
+};
+
+static int zmk_sleep_bc_boot_report(void) {
+    if (zmk_sleep_bc.magic == ZMK_SLEEP_BC_MAGIC && zmk_sleep_bc.stage != 0 &&
+        zmk_sleep_bc.stage < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
+        LOG_WRN("SLEEP-DEBUG breadcrumb from previous boot: stage [%s]%s%s at uptime %lld ms",
+                zmk_sleep_bc_stage_names[zmk_sleep_bc.stage],
+                zmk_sleep_bc.detail[0] ? " dev=" : "", zmk_sleep_bc.detail,
+                zmk_sleep_bc.uptime_ms);
+    } else {
+        LOG_INF("SLEEP-DEBUG: no breadcrumb from previous boot");
+    }
+    zmk_sleep_bc.magic = ZMK_SLEEP_BC_MAGIC;
+    zmk_sleep_bc.stage = 0;
+    zmk_sleep_bc.detail[0] = '\0';
+    return 0;
+}
+SYS_INIT(zmk_sleep_bc_boot_report, APPLICATION, 98);
+#endif /* IS_ENABLED(CONFIG_ZMK_SLEEP) */
+
 static enum zmk_activity_state activity_state;
 
 static uint32_t activity_last_uptime;
@@ -77,14 +137,20 @@ void activity_work_handler(struct k_work *work) {
 #if IS_ENABLED(CONFIG_ZMK_SLEEP)
     if (inactive_time > MAX_SLEEP_MS && !is_usb_power_present()) {
         // Put devices in suspend power mode before sleeping
+        zmk_sleep_bc_mark(1, NULL);
+        zmk_sleep_bc_in_sleep_event = true;
         set_state(ZMK_ACTIVITY_SLEEP);
+        zmk_sleep_bc_in_sleep_event = false;
+        zmk_sleep_bc_mark(2, NULL);
 
         if (zmk_pm_suspend_devices() < 0) {
             LOG_ERR("Failed to suspend all the devices");
             zmk_pm_resume_devices();
+            zmk_sleep_bc_mark(0, NULL);
             return;
         }
 
+        zmk_sleep_bc_mark(5, NULL);
         sys_poweroff();
     } else
 #endif /* IS_ENABLED(CONFIG_ZMK_SLEEP) */

@@ -11,6 +11,24 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/event_manager.h>
 
+/* SLEEP-DEBUG (branch-only): breadcrumb each listener while the SLEEP
+ * activity event is dispatched, so a hung listener is identifiable by its
+ * callback address (symbolize against the build's zmk.elf). */
+#if IS_ENABLED(CONFIG_ZMK_SLEEP)
+#include <stdio.h>
+extern void zmk_sleep_bc_mark(uint32_t stage, const char *detail);
+extern bool zmk_sleep_bc_in_sleep_event;
+static inline void zmk_sleep_bc_listener(const void *cb) {
+    if (zmk_sleep_bc_in_sleep_event) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "listener@%p", cb);
+        zmk_sleep_bc_mark(1, buf);
+    }
+}
+#else
+static inline void zmk_sleep_bc_listener(const void *cb) {}
+#endif
+
 extern struct zmk_event_type *__event_type_start[];
 extern struct zmk_event_type *__event_type_end[];
 
@@ -26,6 +44,7 @@ int zmk_event_manager_handle_from(zmk_event_t *event, uint8_t start_index) {
             continue;
         }
         event->last_listener_index = i;
+        zmk_sleep_bc_listener(ev_sub->listener->callback);
         ret = ev_sub->listener->callback(event);
         switch (ret) {
         case ZMK_EV_EVENT_BUBBLE:

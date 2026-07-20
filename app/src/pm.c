@@ -20,6 +20,13 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 // Reimplement some of the device work from Zephyr PM to work with the new `sys_poweroff` API.
 // TODO: Tweak this to smarter runtime PM of subsystems on sleep.
 
+/* SLEEP-DEBUG (branch-only): breadcrumb helper defined in activity.c */
+#if IS_ENABLED(CONFIG_ZMK_SLEEP)
+extern void zmk_sleep_bc_mark(uint32_t stage, const char *detail);
+#else
+static inline void zmk_sleep_bc_mark(uint32_t stage, const char *detail) {}
+#endif
+
 #ifdef CONFIG_ZMK_PM_DEVICE_SUSPEND_RESUME
 TYPE_SECTION_START_EXTERN(const struct device *, pm_device_slots);
 
@@ -47,6 +54,7 @@ int zmk_pm_suspend_devices(void) {
             continue;
         }
 
+        zmk_sleep_bc_mark(3, dev->name ? dev->name : "<unnamed>");
         ret = pm_device_action_run(dev, PM_DEVICE_ACTION_SUSPEND);
         /* ignore devices not supporting or already at the given state */
         if ((ret == -ENOSYS) || (ret == -ENOTSUP) || (ret == -EALREADY)) {
