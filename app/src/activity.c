@@ -51,9 +51,19 @@ struct zmk_sleep_bc {
     uint32_t stage;
     int64_t uptime_ms;
     char detail[48];
+    /* Survives across multiple resets: which boot we are on since RAM was
+     * last cold, and the last nonzero breadcrumb ever captured. */
+    uint32_t boot_count;
+    uint32_t hist_stage;
+    uint32_t hist_boot;
+    int64_t hist_uptime_ms;
+    char hist_detail[48];
 };
 
 __noinit static struct zmk_sleep_bc zmk_sleep_bc;
+
+/* Whether noinit RAM carried a valid magic into this boot. */
+static bool zmk_sleep_bc_ram_valid;
 
 /* Set while the SLEEP activity event is being dispatched so the event
  * manager can breadcrumb each listener callback (see event_manager.c). */
@@ -80,10 +90,81 @@ static const char *const zmk_sleep_bc_stage_names[] = {
     "5 sys_poweroff reached (normal for a wake from deep sleep)",
 };
 
-/* Copy of the breadcrumb the previous boot left behind, re-logged
- * periodically so it is visible whenever a USB console attaches (the
- * one-shot boot log is long gone from the ring buffer by then). */
-static struct zmk_sleep_bc zmk_sleep_bc_prev;
+/* ---- Watchdog + thread/queue liveness evidence (deadlock hunting) ----
+ * A hardware WDT is fed only from the system workqueue. If the system WQ
+ * starves for WDT_TIMEOUT_MS the chip resets itself (auto-unwedge) and the
+ * warning interrupt records what was running into noinit RAM. Liveness
+ * stamps show when each queue was last alive. */
+#include <zephyr/drivers/watchdog.h>
+#include <zmk/workqueue.h>
+
+#define ZMK_WDT_EV_MAGIC 0xD06F00D5
+#define ZMK_WDT_TIMEOUT_MS 30000
+#define ZMK_WDT_FEED_INTERVAL_S 3
+
+struct zmk_wdt_ev {
+    uint32_t magic;
+    uint32_t boot_count;
+    int64_t syswq_last_ms;
+    int64_t lowwq_last_ms;
+    int64_t timer_last_ms;
+    uint32_t wdt_fired;
+    int64_t wdt_fired_ms;
+    char wdt_thread[16];
+};
+
+__noinit static struct zmk_wdt_ev zmk_wdt_ev;
+static struct zmk_wdt_ev zmk_wdt_ev_prev;
+static bool zmk_dbg_ram_valid;
+
+static const struct device *const zmk_wdt_dev = DEVICE_DT_GET(DT_NODELABEL(wdt0));
+static int zmk_wdt_channel = -1;
+
+static void zmk_wdt_warning_cb(const struct device *dev, int channel_id) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(channel_id);
+    /* ~2 LFCLK cycles before reset: record the bare minimum. */
+    zmk_wdt_ev.wdt_fired = 1;
+    zmk_wdt_ev.wdt_fired_ms = k_uptime_get();
+    const char *name = k_thread_name_get(k_sched_current_thread_query());
+    if (name) {
+        strncpy(zmk_wdt_ev.wdt_thread, name, sizeof(zmk_wdt_ev.wdt_thread) - 1);
+        zmk_wdt_ev.wdt_thread[sizeof(zmk_wdt_ev.wdt_thread) - 1] = '\0';
+    } else {
+        zmk_wdt_ev.wdt_thread[0] = '\0';
+    }
+}
+
+/* System WQ: stamp liveness AND feed the watchdog. */
+static void zmk_wdt_feed_work_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(zmk_wdt_feed_work, zmk_wdt_feed_work_cb);
+static void zmk_wdt_feed_work_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+    zmk_wdt_ev.syswq_last_ms = k_uptime_get();
+    if (zmk_wdt_channel >= 0) {
+        wdt_feed(zmk_wdt_dev, zmk_wdt_channel);
+    }
+    k_work_schedule(&zmk_wdt_feed_work, K_SECONDS(ZMK_WDT_FEED_INTERVAL_S));
+}
+
+/* Low-priority WQ: liveness stamp only. */
+#if IS_ENABLED(CONFIG_ZMK_LOW_PRIORITY_WORK_QUEUE)
+static void zmk_lowwq_stamp_work_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(zmk_lowwq_stamp_work, zmk_lowwq_stamp_work_cb);
+static void zmk_lowwq_stamp_work_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+    zmk_wdt_ev.lowwq_last_ms = k_uptime_get();
+    k_work_reschedule_for_queue(zmk_workqueue_lowprio_work_q(), &zmk_lowwq_stamp_work,
+                                K_SECONDS(ZMK_WDT_FEED_INTERVAL_S));
+}
+#endif
+
+/* Timer ISR: liveness stamp only (proves the tick/IRQ layer is alive). */
+static void zmk_dbg_timer_cb(struct k_timer *timer) {
+    ARG_UNUSED(timer);
+    zmk_wdt_ev.timer_last_ms = k_uptime_get();
+}
+K_TIMER_DEFINE(zmk_dbg_timer, zmk_dbg_timer_cb, NULL);
 
 static void zmk_sleep_bc_report_work_cb(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(zmk_sleep_bc_report_work, zmk_sleep_bc_report_work_cb);
@@ -91,26 +172,88 @@ static K_WORK_DELAYABLE_DEFINE(zmk_sleep_bc_report_work, zmk_sleep_bc_report_wor
 static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
     ARG_UNUSED(work);
 
-    if (zmk_sleep_bc_prev.magic == ZMK_SLEEP_BC_MAGIC && zmk_sleep_bc_prev.stage != 0 &&
-        zmk_sleep_bc_prev.stage < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
-        LOG_WRN("SLEEP-DEBUG breadcrumb from previous boot: stage [%s]%s%s at uptime %lld ms",
-                zmk_sleep_bc_stage_names[zmk_sleep_bc_prev.stage],
-                zmk_sleep_bc_prev.detail[0] ? " dev=" : "", zmk_sleep_bc_prev.detail,
-                zmk_sleep_bc_prev.uptime_ms);
+    /* Sleep-entry breadcrumb history (survives multiple resets). */
+    if (zmk_sleep_bc.hist_stage != 0 &&
+        zmk_sleep_bc.hist_stage < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
+        LOG_WRN("SLEEP-DEBUG: boot #%u (RAM %s); last sleep-entry breadcrumb: stage [%s]%s%s at "
+                "uptime %lld ms, recorded on boot #%u",
+                zmk_sleep_bc.boot_count, zmk_dbg_ram_valid ? "survived reset" : "was cold",
+                zmk_sleep_bc_stage_names[zmk_sleep_bc.hist_stage],
+                zmk_sleep_bc.hist_detail[0] ? " dev=" : "", zmk_sleep_bc.hist_detail,
+                zmk_sleep_bc.hist_uptime_ms, zmk_sleep_bc.hist_boot);
     } else {
-        LOG_INF("SLEEP-DEBUG: no breadcrumb from previous boot");
+        LOG_INF("SLEEP-DEBUG: boot #%u (RAM %s); no sleep-entry breadcrumb since cold boot",
+                zmk_sleep_bc.boot_count, zmk_dbg_ram_valid ? "survived reset" : "was cold");
+    }
+
+    /* Watchdog evidence from the previous boot. */
+    if (zmk_dbg_ram_valid && zmk_wdt_ev_prev.wdt_fired) {
+        LOG_WRN("SLEEP-DEBUG: WATCHDOG fired last boot at uptime %lld ms in thread '%s'; "
+                "sys WQ last alive %lld ms (starved %lld ms), lowprio WQ %lld ms, timer %lld ms",
+                zmk_wdt_ev_prev.wdt_fired_ms, zmk_wdt_ev_prev.wdt_thread,
+                zmk_wdt_ev_prev.syswq_last_ms,
+                zmk_wdt_ev_prev.wdt_fired_ms - zmk_wdt_ev_prev.syswq_last_ms,
+                zmk_wdt_ev_prev.lowwq_last_ms, zmk_wdt_ev_prev.timer_last_ms);
     }
 
     k_work_schedule(&zmk_sleep_bc_report_work, K_SECONDS(30));
 }
 
 static int zmk_sleep_bc_boot_report(void) {
-    zmk_sleep_bc_prev = zmk_sleep_bc;
+    /* Validate/roll the sleep breadcrumb area. */
+    if (zmk_sleep_bc.magic != ZMK_SLEEP_BC_MAGIC || zmk_wdt_ev.magic != ZMK_WDT_EV_MAGIC) {
+        zmk_dbg_ram_valid = false;
+        memset(&zmk_sleep_bc, 0, sizeof(zmk_sleep_bc));
+        zmk_sleep_bc.magic = ZMK_SLEEP_BC_MAGIC;
+        zmk_sleep_bc.boot_count = 1;
+        memset(&zmk_wdt_ev, 0, sizeof(zmk_wdt_ev));
+        zmk_wdt_ev.magic = ZMK_WDT_EV_MAGIC;
+        zmk_wdt_ev.boot_count = 1;
+        memset(&zmk_wdt_ev_prev, 0, sizeof(zmk_wdt_ev_prev));
+    } else {
+        zmk_dbg_ram_valid = true;
+        zmk_sleep_bc.boot_count++;
+        if (zmk_sleep_bc.stage != 0) {
+            zmk_sleep_bc.hist_stage = zmk_sleep_bc.stage;
+            zmk_sleep_bc.hist_boot = zmk_sleep_bc.boot_count - 1;
+            zmk_sleep_bc.hist_uptime_ms = zmk_sleep_bc.uptime_ms;
+            memcpy(zmk_sleep_bc.hist_detail, zmk_sleep_bc.detail,
+                   sizeof(zmk_sleep_bc.hist_detail));
+            zmk_sleep_bc.stage = 0;
+            zmk_sleep_bc.detail[0] = '\0';
+        }
+        /* Preserve WDT evidence for reporting, then reset live fields. */
+        zmk_wdt_ev_prev = zmk_wdt_ev;
+        zmk_wdt_ev.boot_count++;
+        zmk_wdt_ev.wdt_fired = 0;
+        zmk_wdt_ev.wdt_thread[0] = '\0';
+        zmk_wdt_ev.syswq_last_ms = zmk_wdt_ev.lowwq_last_ms = zmk_wdt_ev.timer_last_ms = 0;
+    }
 
-    zmk_sleep_bc.magic = ZMK_SLEEP_BC_MAGIC;
-    zmk_sleep_bc.stage = 0;
-    zmk_sleep_bc.detail[0] = '\0';
+    /* Arm the watchdog. */
+    if (device_is_ready(zmk_wdt_dev)) {
+        const struct wdt_timeout_cfg cfg = {
+            .window = {.min = 0, .max = ZMK_WDT_TIMEOUT_MS},
+            .callback = zmk_wdt_warning_cb,
+            .flags = WDT_FLAG_RESET_SOC,
+        };
+        zmk_wdt_channel = wdt_install_timeout(zmk_wdt_dev, &cfg);
+        if (zmk_wdt_channel < 0 || wdt_setup(zmk_wdt_dev, WDT_OPT_PAUSE_HALTED_BY_DBG) < 0) {
+            LOG_ERR("SLEEP-DEBUG: failed to arm watchdog (%d)", zmk_wdt_channel);
+            zmk_wdt_channel = -1;
+        } else {
+            LOG_INF("SLEEP-DEBUG: watchdog armed (%d ms, fed from system WQ)", ZMK_WDT_TIMEOUT_MS);
+        }
+    } else {
+        LOG_ERR("SLEEP-DEBUG: wdt0 not ready");
+    }
 
+    k_work_schedule(&zmk_wdt_feed_work, K_NO_WAIT);
+#if IS_ENABLED(CONFIG_ZMK_LOW_PRIORITY_WORK_QUEUE)
+    k_work_reschedule_for_queue(zmk_workqueue_lowprio_work_q(), &zmk_lowwq_stamp_work, K_NO_WAIT);
+#endif
+    k_timer_start(&zmk_dbg_timer, K_SECONDS(ZMK_WDT_FEED_INTERVAL_S),
+                  K_SECONDS(ZMK_WDT_FEED_INTERVAL_S));
     k_work_schedule(&zmk_sleep_bc_report_work, K_SECONDS(5));
     return 0;
 }
