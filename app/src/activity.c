@@ -115,7 +115,10 @@ struct zmk_wdt_ev {
 
 __noinit static struct zmk_wdt_ev zmk_wdt_ev;
 static struct zmk_wdt_ev zmk_wdt_ev_prev;
-static bool zmk_dbg_ram_valid;
+/* Each noinit struct's validity is tracked independently: a hiccup in one
+ * must never cause the other's (possibly crucial) evidence to be discarded. */
+static bool zmk_sleep_bc_valid;
+static bool zmk_wdt_ev_valid;
 
 static const struct device *const zmk_wdt_dev = DEVICE_DT_GET(DT_NODELABEL(wdt0));
 static int zmk_wdt_channel = -1;
@@ -177,41 +180,43 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
         zmk_sleep_bc.hist_stage < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
         LOG_WRN("SLEEP-DEBUG: boot #%u (RAM %s); last sleep-entry breadcrumb: stage [%s]%s%s at "
                 "uptime %lld ms, recorded on boot #%u",
-                zmk_sleep_bc.boot_count, zmk_dbg_ram_valid ? "survived reset" : "was cold",
+                zmk_sleep_bc.boot_count, zmk_sleep_bc_valid ? "survived reset" : "was cold",
                 zmk_sleep_bc_stage_names[zmk_sleep_bc.hist_stage],
                 zmk_sleep_bc.hist_detail[0] ? " dev=" : "", zmk_sleep_bc.hist_detail,
                 zmk_sleep_bc.hist_uptime_ms, zmk_sleep_bc.hist_boot);
     } else {
         LOG_INF("SLEEP-DEBUG: boot #%u (RAM %s); no sleep-entry breadcrumb since cold boot",
-                zmk_sleep_bc.boot_count, zmk_dbg_ram_valid ? "survived reset" : "was cold");
+                zmk_sleep_bc.boot_count, zmk_sleep_bc_valid ? "survived reset" : "was cold");
     }
 
     /* Watchdog evidence from the previous boot. */
-    if (zmk_dbg_ram_valid && zmk_wdt_ev_prev.wdt_fired) {
+    if (zmk_wdt_ev_valid && zmk_wdt_ev_prev.wdt_fired) {
         LOG_WRN("SLEEP-DEBUG: WATCHDOG fired last boot at uptime %lld ms in thread '%s'; "
                 "sys WQ last alive %lld ms (starved %lld ms), lowprio WQ %lld ms, timer %lld ms",
                 zmk_wdt_ev_prev.wdt_fired_ms, zmk_wdt_ev_prev.wdt_thread,
                 zmk_wdt_ev_prev.syswq_last_ms,
                 zmk_wdt_ev_prev.wdt_fired_ms - zmk_wdt_ev_prev.syswq_last_ms,
                 zmk_wdt_ev_prev.lowwq_last_ms, zmk_wdt_ev_prev.timer_last_ms);
+    } else if (!zmk_wdt_ev_valid) {
+        /* Should be rare: only a true power loss (not a WDT/soft reset)
+         * should ever land here. Surfaced explicitly so a bug here is
+         * visible rather than silently swallowing WDT evidence again. */
+        LOG_WRN("SLEEP-DEBUG: WDT evidence area was NOT retained across the last reset "
+                "(unexpected unless this was a power-cycle or fresh flash)");
     }
 
     k_work_schedule(&zmk_sleep_bc_report_work, K_SECONDS(30));
 }
 
 static int zmk_sleep_bc_boot_report(void) {
-    /* Validate/roll the sleep breadcrumb area. */
-    if (zmk_sleep_bc.magic != ZMK_SLEEP_BC_MAGIC || zmk_wdt_ev.magic != ZMK_WDT_EV_MAGIC) {
-        zmk_dbg_ram_valid = false;
+    /* Validate/roll EACH noinit struct independently — a hiccup or
+     * genuine corruption in one must never discard the other's evidence. */
+    zmk_sleep_bc_valid = (zmk_sleep_bc.magic == ZMK_SLEEP_BC_MAGIC);
+    if (!zmk_sleep_bc_valid) {
         memset(&zmk_sleep_bc, 0, sizeof(zmk_sleep_bc));
         zmk_sleep_bc.magic = ZMK_SLEEP_BC_MAGIC;
         zmk_sleep_bc.boot_count = 1;
-        memset(&zmk_wdt_ev, 0, sizeof(zmk_wdt_ev));
-        zmk_wdt_ev.magic = ZMK_WDT_EV_MAGIC;
-        zmk_wdt_ev.boot_count = 1;
-        memset(&zmk_wdt_ev_prev, 0, sizeof(zmk_wdt_ev_prev));
     } else {
-        zmk_dbg_ram_valid = true;
         zmk_sleep_bc.boot_count++;
         if (zmk_sleep_bc.stage != 0) {
             zmk_sleep_bc.hist_stage = zmk_sleep_bc.stage;
@@ -222,6 +227,15 @@ static int zmk_sleep_bc_boot_report(void) {
             zmk_sleep_bc.stage = 0;
             zmk_sleep_bc.detail[0] = '\0';
         }
+    }
+
+    zmk_wdt_ev_valid = (zmk_wdt_ev.magic == ZMK_WDT_EV_MAGIC);
+    if (!zmk_wdt_ev_valid) {
+        memset(&zmk_wdt_ev, 0, sizeof(zmk_wdt_ev));
+        zmk_wdt_ev.magic = ZMK_WDT_EV_MAGIC;
+        zmk_wdt_ev.boot_count = 1;
+        memset(&zmk_wdt_ev_prev, 0, sizeof(zmk_wdt_ev_prev));
+    } else {
         /* Preserve WDT evidence for reporting, then reset live fields. */
         zmk_wdt_ev_prev = zmk_wdt_ev;
         zmk_wdt_ev.boot_count++;
