@@ -62,6 +62,12 @@ static uint8_t zmk_gpregret_read_and_clear(void) {
     return val;
 }
 
+static uint8_t zmk_gpregret2_read_and_clear(void) {
+    uint8_t val = (uint8_t)NRF_POWER->GPREGRET2;
+    NRF_POWER->GPREGRET2 = 0;
+    return val;
+}
+
 struct zmk_sleep_bc {
     uint32_t magic;
     uint32_t stage;
@@ -138,19 +144,50 @@ static bool zmk_wdt_ev_valid;
 static const struct device *const zmk_wdt_dev = DEVICE_DT_GET(DT_NODELABEL(wdt0));
 static int zmk_wdt_channel = -1;
 
+/* GPREGRET2: our one remaining byte of reset-proof storage (GPREGRET
+ * itself holds the sleep-entry stage). Encodes which thread was running
+ * at the exact moment the watchdog fired — computed here, while the
+ * (soon to be wiped by the bootloader) noinit data is still valid, so the
+ * conclusion survives even though the detail doesn't. */
+#define ZMK_WDT_CULPRIT_UNKNOWN 0
+#define ZMK_WDT_CULPRIT_SYSWQ 1   /* a work item on the system WQ itself is stuck */
+#define ZMK_WDT_CULPRIT_LOWWQ 2   /* a work item on ZMK's low-priority WQ is stuck */
+#define ZMK_WDT_CULPRIT_OTHER 3   /* some other thread is hogging the CPU, starving
+                                   * the system WQ from ever running at all */
+
+static const char *const zmk_wdt_culprit_names[] = {
+    [ZMK_WDT_CULPRIT_UNKNOWN] = "unknown",
+    [ZMK_WDT_CULPRIT_SYSWQ] = "system workqueue itself is stuck (a work item is "
+                              "looping/blocking forever)",
+    [ZMK_WDT_CULPRIT_LOWWQ] = "ZMK low-priority workqueue itself is stuck",
+    [ZMK_WDT_CULPRIT_OTHER] = "some OTHER thread is hogging the CPU, starving the "
+                              "system workqueue from running at all",
+};
+
 static void zmk_wdt_warning_cb(const struct device *dev, int channel_id) {
     ARG_UNUSED(dev);
     ARG_UNUSED(channel_id);
     /* ~2 LFCLK cycles before reset: record the bare minimum. */
     zmk_wdt_ev.wdt_fired = 1;
     zmk_wdt_ev.wdt_fired_ms = k_uptime_get();
-    const char *name = k_thread_name_get(k_sched_current_thread_query());
+    k_tid_t cur = k_sched_current_thread_query();
+    const char *name = k_thread_name_get(cur);
     if (name) {
         strncpy(zmk_wdt_ev.wdt_thread, name, sizeof(zmk_wdt_ev.wdt_thread) - 1);
         zmk_wdt_ev.wdt_thread[sizeof(zmk_wdt_ev.wdt_thread) - 1] = '\0';
     } else {
         zmk_wdt_ev.wdt_thread[0] = '\0';
     }
+
+    uint8_t culprit = ZMK_WDT_CULPRIT_OTHER;
+    if (cur == &k_sys_work_q.thread) {
+        culprit = ZMK_WDT_CULPRIT_SYSWQ;
+#if IS_ENABLED(CONFIG_ZMK_LOW_PRIORITY_WORK_QUEUE)
+    } else if (cur == &zmk_workqueue_lowprio_work_q()->thread) {
+        culprit = ZMK_WDT_CULPRIT_LOWWQ;
+#endif
+    }
+    NRF_POWER->GPREGRET2 = culprit;
 }
 
 /* System WQ: stamp liveness AND feed the watchdog. */
@@ -194,6 +231,7 @@ static uint32_t zmk_wdt_ev_raw_magic;
  * moment of whatever caused the PREVIOUS reset — immune to the noinit-RAM
  * wipe. Captured once in zmk_sleep_bc_boot_report(), reported every 30s. */
 static uint8_t zmk_gpregret_at_boot;
+static uint8_t zmk_gpregret2_at_boot;
 
 static void zmk_sleep_bc_report_work_cb(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(zmk_sleep_bc_report_work, zmk_sleep_bc_report_work_cb);
@@ -219,6 +257,14 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
                 "(value=%u) — if that reset was watchdog-triggered, the freeze is elsewhere "
                 "(e.g. while awake/mid-use), not in the sleep path",
                 zmk_gpregret_at_boot);
+    }
+
+    /* GPREGRET2: which thread the watchdog caught running, if it fired.
+     * Only meaningful when the reset was actually watchdog-triggered —
+     * check RESETREAS' WATCHDOG bit alongside this. */
+    if (zmk_gpregret2_at_boot < ARRAY_SIZE(zmk_wdt_culprit_names)) {
+        LOG_WRN("SLEEP-DEBUG: GPREGRET2 culprit code from last boot: %s",
+                zmk_wdt_culprit_names[zmk_gpregret2_at_boot]);
     }
 
     /* Sleep-entry breadcrumb history (survives multiple resets). */
@@ -256,6 +302,7 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
 
 static int zmk_sleep_bc_boot_report(void) {
     zmk_gpregret_at_boot = zmk_gpregret_read_and_clear();
+    zmk_gpregret2_at_boot = zmk_gpregret2_read_and_clear();
     zmk_sleep_bc_raw_magic = zmk_sleep_bc.magic;
     zmk_wdt_ev_raw_magic = zmk_wdt_ev.magic;
 
