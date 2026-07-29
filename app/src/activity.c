@@ -175,6 +175,10 @@ static K_WORK_DELAYABLE_DEFINE(zmk_sleep_bc_report_work, zmk_sleep_bc_report_wor
 static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
     ARG_UNUSED(work);
 
+    LOG_WRN("SLEEP-DEBUG: raw magic at this boot's start: sleep_bc=0x%08x (want 0x%08x) "
+            "wdt_ev=0x%08x (want 0x%08x)",
+            zmk_sleep_bc_raw_magic, ZMK_SLEEP_BC_MAGIC, zmk_wdt_ev_raw_magic, ZMK_WDT_EV_MAGIC);
+
     /* Sleep-entry breadcrumb history (survives multiple resets). */
     if (zmk_sleep_bc.hist_stage != 0 &&
         zmk_sleep_bc.hist_stage < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
@@ -208,7 +212,17 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
     k_work_schedule(&zmk_sleep_bc_report_work, K_SECONDS(30));
 }
 
+/* Raw magic values exactly as found in noinit RAM at boot, captured before
+ * anything overwrites them. Reported unconditionally every 30s so we can
+ * tell "genuinely zeroed/random RAM" (retention truly failed) apart from
+ * "some other bug" (e.g. wrong value, consistent non-zero garbage). */
+static uint32_t zmk_sleep_bc_raw_magic;
+static uint32_t zmk_wdt_ev_raw_magic;
+
 static int zmk_sleep_bc_boot_report(void) {
+    zmk_sleep_bc_raw_magic = zmk_sleep_bc.magic;
+    zmk_wdt_ev_raw_magic = zmk_wdt_ev.magic;
+
     /* Validate/roll EACH noinit struct independently — a hiccup or
      * genuine corruption in one must never discard the other's evidence. */
     zmk_sleep_bc_valid = (zmk_sleep_bc.magic == ZMK_SLEEP_BC_MAGIC);
