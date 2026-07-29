@@ -43,8 +43,24 @@ bool is_usb_power_present(void) {
  * kept in noinit RAM so they survive a reset-button press after a hang.
  * After a wedge: single-tap reset, plug USB, read the boot log. */
 #include <string.h>
+#include <nrfx.h>
 
 #define ZMK_SLEEP_BC_MAGIC 0x51EEDB06
+
+/* GPREGRET (nRF52 POWER peripheral): a dedicated 1-byte retention register,
+ * documented to survive ANY reset except a true power-on-reset — including
+ * a full pass back through the UF2 bootloader, which (unlike our own
+ * noinit RAM, per the raw-magic dump showing a clean 0x00000000 every
+ * time) appears to zero application SRAM before jumping to the app on
+ * every boot. GPREGRET is the mechanism bootloaders themselves use for
+ * double-reset detection, precisely because it is immune to that. Holds
+ * the current sleep-entry stage (0 = not attempting sleep entry), updated
+ * on every zmk_sleep_bc_mark() call; read (and cleared) at next boot. */
+static uint8_t zmk_gpregret_read_and_clear(void) {
+    uint8_t val = (uint8_t)NRF_POWER->GPREGRET;
+    NRF_POWER->GPREGRET = 0;
+    return val;
+}
 
 struct zmk_sleep_bc {
     uint32_t magic;
@@ -62,14 +78,13 @@ struct zmk_sleep_bc {
 
 __noinit static struct zmk_sleep_bc zmk_sleep_bc;
 
-/* Whether noinit RAM carried a valid magic into this boot. */
-static bool zmk_sleep_bc_ram_valid;
-
 /* Set while the SLEEP activity event is being dispatched so the event
  * manager can breadcrumb each listener callback (see event_manager.c). */
 bool zmk_sleep_bc_in_sleep_event;
 
 void zmk_sleep_bc_mark(uint32_t stage, const char *detail) {
+    NRF_POWER->GPREGRET = (uint8_t)stage;
+
     zmk_sleep_bc.magic = ZMK_SLEEP_BC_MAGIC;
     zmk_sleep_bc.stage = stage;
     zmk_sleep_bc.uptime_ms = k_uptime_get();
@@ -175,6 +190,10 @@ K_TIMER_DEFINE(zmk_dbg_timer, zmk_dbg_timer_cb, NULL);
  * "some other bug" (e.g. wrong value, consistent non-zero garbage). */
 static uint32_t zmk_sleep_bc_raw_magic;
 static uint32_t zmk_wdt_ev_raw_magic;
+/* GPREGRET value found at boot, i.e. the sleep-entry stage active at the
+ * moment of whatever caused the PREVIOUS reset — immune to the noinit-RAM
+ * wipe. Captured once in zmk_sleep_bc_boot_report(), reported every 30s. */
+static uint8_t zmk_gpregret_at_boot;
 
 static void zmk_sleep_bc_report_work_cb(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(zmk_sleep_bc_report_work, zmk_sleep_bc_report_work_cb);
@@ -185,6 +204,22 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
     LOG_WRN("SLEEP-DEBUG: raw magic at this boot's start: sleep_bc=0x%08x (want 0x%08x) "
             "wdt_ev=0x%08x (want 0x%08x)",
             zmk_sleep_bc_raw_magic, ZMK_SLEEP_BC_MAGIC, zmk_wdt_ev_raw_magic, ZMK_WDT_EV_MAGIC);
+
+    /* GPREGRET: immune to the noinit-RAM wipe. A nonzero value here means
+     * the PREVIOUS reset (whatever caused it) happened while stage N of
+     * sleep-entry was in progress; 0 means it was NOT inside sleep-entry
+     * at all when that reset occurred. */
+    if (zmk_gpregret_at_boot != 0 &&
+        zmk_gpregret_at_boot < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
+        LOG_WRN("SLEEP-DEBUG: GPREGRET says the LAST reset happened during sleep-entry stage "
+                "[%s] (this survives even when noinit RAM does not)",
+                zmk_sleep_bc_stage_names[zmk_gpregret_at_boot]);
+    } else {
+        LOG_WRN("SLEEP-DEBUG: GPREGRET says the LAST reset did NOT happen during sleep-entry "
+                "(value=%u) — if that reset was watchdog-triggered, the freeze is elsewhere "
+                "(e.g. while awake/mid-use), not in the sleep path",
+                zmk_gpregret_at_boot);
+    }
 
     /* Sleep-entry breadcrumb history (survives multiple resets). */
     if (zmk_sleep_bc.hist_stage != 0 &&
@@ -220,6 +255,7 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
 }
 
 static int zmk_sleep_bc_boot_report(void) {
+    zmk_gpregret_at_boot = zmk_gpregret_read_and_clear();
     zmk_sleep_bc_raw_magic = zmk_sleep_bc.magic;
     zmk_wdt_ev_raw_magic = zmk_wdt_ev.magic;
 
