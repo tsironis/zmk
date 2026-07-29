@@ -169,6 +169,13 @@ static void zmk_dbg_timer_cb(struct k_timer *timer) {
 }
 K_TIMER_DEFINE(zmk_dbg_timer, zmk_dbg_timer_cb, NULL);
 
+/* Raw magic values exactly as found in noinit RAM at boot, captured before
+ * anything overwrites them. Reported unconditionally every 30s so we can
+ * tell "genuinely zeroed/random RAM" (retention truly failed) apart from
+ * "some other bug" (e.g. wrong value, consistent non-zero garbage). */
+static uint32_t zmk_sleep_bc_raw_magic;
+static uint32_t zmk_wdt_ev_raw_magic;
+
 static void zmk_sleep_bc_report_work_cb(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(zmk_sleep_bc_report_work, zmk_sleep_bc_report_work_cb);
 
@@ -211,13 +218,6 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
 
     k_work_schedule(&zmk_sleep_bc_report_work, K_SECONDS(30));
 }
-
-/* Raw magic values exactly as found in noinit RAM at boot, captured before
- * anything overwrites them. Reported unconditionally every 30s so we can
- * tell "genuinely zeroed/random RAM" (retention truly failed) apart from
- * "some other bug" (e.g. wrong value, consistent non-zero garbage). */
-static uint32_t zmk_sleep_bc_raw_magic;
-static uint32_t zmk_wdt_ev_raw_magic;
 
 static int zmk_sleep_bc_boot_report(void) {
     zmk_sleep_bc_raw_magic = zmk_sleep_bc.magic;
