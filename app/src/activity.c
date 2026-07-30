@@ -68,6 +68,17 @@ static uint8_t zmk_gpregret2_read_and_clear(void) {
     return val;
 }
 
+/* Sentinel test (v9): a fast, user-triggerable check that doesn't require
+ * waiting for a real freeze. Written ONCE per boot, right after reading
+ * whatever was there before. If a subsequent single reset-button press
+ * (or a real WDT fire) still reads back the sentinel unchanged next boot,
+ * that specific register did NOT retain/get-written-to across that reset
+ * — disambiguating "retention itself fails on this board" from "the WDT
+ * callback never ran/wrote." A real sleep_bc_mark() or WDT fire legitimately
+ * overwrites these before the next boot, which is expected and fine. */
+#define ZMK_GPREGRET_SENTINEL 0xDD
+#define ZMK_GPREGRET2_SENTINEL 0xEE
+
 struct zmk_sleep_bc {
     uint32_t magic;
     uint32_t stage;
@@ -253,24 +264,38 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
      * the PREVIOUS reset (whatever caused it) happened while stage N of
      * sleep-entry was in progress; 0 means it was NOT inside sleep-entry
      * at all when that reset occurred. */
-    if (zmk_gpregret_at_boot != 0 &&
-        zmk_gpregret_at_boot < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
+    if (zmk_gpregret_at_boot == ZMK_GPREGRET_SENTINEL) {
+        LOG_WRN("SLEEP-DEBUG: GPREGRET sentinel (0x%02x) survived UNCHANGED from last boot — "
+                "retention works for this register across whatever reset just happened, and "
+                "no sleep-entry stage was marked in between",
+                ZMK_GPREGRET_SENTINEL);
+    } else if (zmk_gpregret_at_boot != 0 &&
+               zmk_gpregret_at_boot < ARRAY_SIZE(zmk_sleep_bc_stage_names)) {
         LOG_WRN("SLEEP-DEBUG: GPREGRET says the LAST reset happened during sleep-entry stage "
                 "[%s] (this survives even when noinit RAM does not)",
                 zmk_sleep_bc_stage_names[zmk_gpregret_at_boot]);
     } else {
-        LOG_WRN("SLEEP-DEBUG: GPREGRET says the LAST reset did NOT happen during sleep-entry "
-                "(value=%u) — if that reset was watchdog-triggered, the freeze is elsewhere "
-                "(e.g. while awake/mid-use), not in the sleep path",
-                zmk_gpregret_at_boot);
+        LOG_WRN("SLEEP-DEBUG: GPREGRET read 0x%02x at boot (sentinel was 0x%02x, so this "
+                "register did NOT simply retain its prior value across the last reset)",
+                zmk_gpregret_at_boot, ZMK_GPREGRET_SENTINEL);
     }
 
     /* GPREGRET2: which thread the watchdog caught running, if it fired.
      * Only meaningful when the reset was actually watchdog-triggered —
      * check RESETREAS' WATCHDOG bit alongside this. */
-    if (zmk_gpregret2_at_boot < ARRAY_SIZE(zmk_wdt_culprit_names)) {
+    if (zmk_gpregret2_at_boot == ZMK_GPREGRET2_SENTINEL) {
+        LOG_WRN("SLEEP-DEBUG: GPREGRET2 sentinel (0x%02x) survived UNCHANGED from last boot — "
+                "the WDT culprit-write was never reached (callback didn't fire, or didn't get "
+                "this far) across whatever reset just happened",
+                ZMK_GPREGRET2_SENTINEL);
+    } else if (zmk_gpregret2_at_boot < ARRAY_SIZE(zmk_wdt_culprit_names)) {
         LOG_WRN("SLEEP-DEBUG: GPREGRET2 culprit code from last boot: %s",
                 zmk_wdt_culprit_names[zmk_gpregret2_at_boot]);
+    } else {
+        LOG_WRN("SLEEP-DEBUG: GPREGRET2 read 0x%02x at boot (sentinel was 0x%02x, and it's not "
+                "a known culprit code either — this register did NOT simply retain its prior "
+                "value across the last reset)",
+                zmk_gpregret2_at_boot, ZMK_GPREGRET2_SENTINEL);
     }
 
     /* Sleep-entry breadcrumb history (survives multiple resets). */
@@ -309,6 +334,8 @@ static void zmk_sleep_bc_report_work_cb(struct k_work *work) {
 static int zmk_sleep_bc_boot_report(void) {
     zmk_gpregret_at_boot = zmk_gpregret_read_and_clear();
     zmk_gpregret2_at_boot = zmk_gpregret2_read_and_clear();
+    NRF_POWER->GPREGRET = ZMK_GPREGRET_SENTINEL;
+    NRF_POWER->GPREGRET2 = ZMK_GPREGRET2_SENTINEL;
     zmk_sleep_bc_raw_magic = zmk_sleep_bc.magic;
     zmk_wdt_ev_raw_magic = zmk_wdt_ev.magic;
 
