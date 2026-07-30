@@ -167,18 +167,13 @@ static const char *const zmk_wdt_culprit_names[] = {
 static void zmk_wdt_warning_cb(const struct device *dev, int channel_id) {
     ARG_UNUSED(dev);
     ARG_UNUSED(channel_id);
-    /* ~2 LFCLK cycles before reset: record the bare minimum. */
-    zmk_wdt_ev.wdt_fired = 1;
-    zmk_wdt_ev.wdt_fired_ms = k_uptime_get();
+    /* nRF52 gives only ~2 LFCLK cycles (~61us) between this warning and the
+     * actual hardware reset. Do the ONE thing that actually survives
+     * (the GPREGRET2 write) FIRST, before spending any of that budget on
+     * noinit-RAM bookkeeping we already know gets wiped by the bootloader
+     * anyway — a prior build lost the GPREGRET2 write entirely because it
+     * ran last, after uptime/name/strncpy ate the whole window. */
     k_tid_t cur = k_sched_current_thread_query();
-    const char *name = k_thread_name_get(cur);
-    if (name) {
-        strncpy(zmk_wdt_ev.wdt_thread, name, sizeof(zmk_wdt_ev.wdt_thread) - 1);
-        zmk_wdt_ev.wdt_thread[sizeof(zmk_wdt_ev.wdt_thread) - 1] = '\0';
-    } else {
-        zmk_wdt_ev.wdt_thread[0] = '\0';
-    }
-
     uint8_t culprit = ZMK_WDT_CULPRIT_OTHER;
     if (cur == &k_sys_work_q.thread) {
         culprit = ZMK_WDT_CULPRIT_SYSWQ;
@@ -188,6 +183,17 @@ static void zmk_wdt_warning_cb(const struct device *dev, int channel_id) {
 #endif
     }
     NRF_POWER->GPREGRET2 = culprit;
+
+    /* Best-effort only from here on — may not complete before reset. */
+    zmk_wdt_ev.wdt_fired = 1;
+    zmk_wdt_ev.wdt_fired_ms = k_uptime_get();
+    const char *name = k_thread_name_get(cur);
+    if (name) {
+        strncpy(zmk_wdt_ev.wdt_thread, name, sizeof(zmk_wdt_ev.wdt_thread) - 1);
+        zmk_wdt_ev.wdt_thread[sizeof(zmk_wdt_ev.wdt_thread) - 1] = '\0';
+    } else {
+        zmk_wdt_ev.wdt_thread[0] = '\0';
+    }
 }
 
 /* System WQ: stamp liveness AND feed the watchdog. */
